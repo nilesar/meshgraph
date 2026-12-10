@@ -9,25 +9,22 @@ import (
 	"meshgraph/internal/graph/model"
 )
 
-// ErrCycleDetected is returned by TopoSort when the induced subgraph contains a cycle.
 var ErrCycleDetected = errors.New("cycle detected in graph")
 
-// GraphReader is the minimal read contract required by traversal algorithms.
-// Day 1's storage.Store (and *storage.MemoryStore) satisfies this implicitly.
 type GraphReader interface {
 	GetVertex(ctx context.Context, id string) (model.Vertex, error)
 	GetNeighbors(ctx context.Context, vertexID string, dir model.Direction, relation string) ([]model.Edge, error)
 }
 
-// Options configures bounded BFS traversal behavior.
+
 type Options struct {
 	Direction      model.Direction
-	MaxDepth       int    // <= 0 means unlimited depth
+	MaxDepth       int    
 	MaxResults     int    // <= 0 means unlimited vertices
-	RelationFilter string // empty means traverse all edge relations
+	RelationFilter string 
 }
 
-// Step represents a single discovered vertex during traversal.
+
 type Step struct {
 	VertexID  string
 	Depth     int
