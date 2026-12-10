@@ -7,6 +7,7 @@ import (
 
 	"meshgraph/internal/graph/model"
 	"meshgraph/internal/graph/storage"
+	"meshgraph/internal/graph/traversal"
 )
 
 func main() {
@@ -14,10 +15,14 @@ func main() {
 	store := storage.NewMemoryStore()
 	defer store.Close()
 
+	serviceIDs := []string{
+		"api-gateway", "auth", "postgres",
+		"payment", "redis", "order", "notification",
+	}
 	services := []model.Vertex{
 		{ID: "api-gateway", Label: "Service", Properties: map[string]string{"status": "HEALTHY"}},
 		{ID: "auth", Label: "Service", Properties: map[string]string{"status": "HEALTHY"}},
-		{ID: "postgres", Label: "Database", Properties: map[string]string{"status": "HEALTHY"}},
+		{ID: "postgres", Label: "Database", Properties: map[string]string{"status": "UNAVAILABLE"}},
 		{ID: "payment", Label: "Service", Properties: map[string]string{"status": "HEALTHY"}},
 		{ID: "redis", Label: "Cache", Properties: map[string]string{"status": "HEALTHY"}},
 		{ID: "order", Label: "Service", Properties: map[string]string{"status": "HEALTHY"}},
@@ -44,18 +49,18 @@ func main() {
 		}
 	}
 
-	ver, err := store.GraphVersion(ctx)
+	blast, err := traversal.BlastRadius(ctx, store, "postgres", 0)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("MeshGraph initialized at graph version %d\n", ver)
+	fmt.Println("Blast radius if postgres goes down:")
+	for _, step := range blast {
+		fmt.Printf("  [depth %d] %s (via %q)\n", step.Depth, step.VertexID, step.ViaEdgeID)
+	}
 
-	dependents, err := store.GetNeighbors(ctx, "postgres", model.DirectionIn, "DEPENDS_ON")
+	bootOrder, err := traversal.TopoSort(ctx, store, serviceIDs, model.DirectionIn, "DEPENDS_ON")
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println("Direct dependents of postgres:")
-	for _, e := range dependents {
-		fmt.Printf("  - %s --(%s)--> %s\n", e.SourceID, e.Relation, e.TargetID)
-	}
+	fmt.Printf("Safe infrastructure recovery order: %v\n", bootOrder)
 }
