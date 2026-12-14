@@ -7,24 +7,21 @@ import (
 	"strings"
 
 	"meshgraph/internal/graph/model"
+	"meshgraph/internal/graph/storage"
 )
 
+// ErrCycleDetected is returned by TopoSort when the induced subgraph contains a cycle.
 var ErrCycleDetected = errors.New("cycle detected in graph")
 
-type GraphReader interface {
-	GetVertex(ctx context.Context, id string) (model.Vertex, error)
-	GetNeighbors(ctx context.Context, vertexID string, dir model.Direction, relation string) ([]model.Edge, error)
-}
-
-
+// Options configures bounded BFS traversal behavior.
 type Options struct {
 	Direction      model.Direction
-	MaxDepth       int    
+	MaxDepth       int    // <= 0 means unlimited depth
 	MaxResults     int    // <= 0 means unlimited vertices
-	RelationFilter string 
+	RelationFilter string // empty means traverse all edge relations
 }
 
-
+// Step represents a single discovered vertex during traversal.
 type Step struct {
 	VertexID  string
 	Depth     int
@@ -32,7 +29,7 @@ type Step struct {
 }
 
 // BFS performs a bounded breadth-first traversal starting from startID.
-func BFS(ctx context.Context, g GraphReader, startID string, opts Options) ([]Step, error) {
+func BFS(ctx context.Context, g storage.Reader, startID string, opts Options) ([]Step, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -87,8 +84,7 @@ func BFS(ctx context.Context, g GraphReader, startID string, opts Options) ([]St
 
 // BlastRadius traverses incoming DEPENDS_ON edges from failedVertexID to find all
 // directly and transitively impacted services.
-// Depth 0 is failedVertexID; Depth 1 are direct dependents; Depth >= 2 are transitive.
-func BlastRadius(ctx context.Context, g GraphReader, failedVertexID string, maxDepth int) ([]Step, error) {
+func BlastRadius(ctx context.Context, g storage.Reader, failedVertexID string, maxDepth int) ([]Step, error) {
 	return BFS(ctx, g, failedVertexID, Options{
 		Direction:      model.DirectionIn,
 		MaxDepth:       maxDepth,
@@ -97,8 +93,7 @@ func BlastRadius(ctx context.Context, g GraphReader, failedVertexID string, maxD
 }
 
 // HasCycle checks the induced subgraph of vertexIDs for directed cycles using 3-color DFS.
-// When a cycle exists, it returns the closed vertex path (e.g. ["B", "D", "B"]) and true.
-func HasCycle(ctx context.Context, g GraphReader, vertexIDs []string, dir model.Direction, relation string) ([]string, bool, error) {
+func HasCycle(ctx context.Context, g storage.Reader, vertexIDs []string, dir model.Direction, relation string) ([]string, bool, error) {
 	ids, vertexSet := normalizeVertexSet(vertexIDs)
 
 	const (
@@ -162,9 +157,7 @@ func HasCycle(ctx context.Context, g GraphReader, vertexIDs []string, dir model.
 }
 
 // TopoSort computes a topological ordering of vertexIDs using Kahn's algorithm.
-// With DirectionOut, edge u -> v places u before v (workflow execution order).
-// With DirectionIn, edge u -> v (u depends on v) places v before u (startup/recovery order).
-func TopoSort(ctx context.Context, g GraphReader, vertexIDs []string, dir model.Direction, relation string) ([]string, error) {
+func TopoSort(ctx context.Context, g storage.Reader, vertexIDs []string, dir model.Direction, relation string) ([]string, error) {
 	ids, vertexSet := normalizeVertexSet(vertexIDs)
 	if len(ids) == 0 {
 		return nil, nil
