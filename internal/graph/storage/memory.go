@@ -10,8 +10,12 @@ import (
 	"meshgraph/internal/graph/model"
 )
 
-// Compile-time check that *MemoryStore satisfies Store.
 var _ Store = (*MemoryStore)(nil)
+
+type propPair struct {
+	key   string
+	value string
+}
 
 // MemoryStore is a thread-safe in-memory property graph engine.
 type MemoryStore struct {
@@ -19,8 +23,10 @@ type MemoryStore struct {
 	version  int64
 	vertices map[string]model.Vertex
 	edges    map[string]model.Edge
-	outEdges map[string]map[string]struct{} // sourceVertexID -> set of edgeIDs
-	inEdges  map[string]map[string]struct{} // targetVertexID -> set of edgeIDs
+	outEdges map[string]map[string]struct{}
+	inEdges  map[string]map[string]struct{}
+	labelIdx map[string]map[string]struct{}
+	propIdx  map[propPair]map[string]struct{}
 }
 
 // NewMemoryStore initializes an empty in-memory graph store.
@@ -30,6 +36,8 @@ func NewMemoryStore() *MemoryStore {
 		edges:    make(map[string]model.Edge),
 		outEdges: make(map[string]map[string]struct{}),
 		inEdges:  make(map[string]map[string]struct{}),
+		labelIdx: make(map[string]map[string]struct{}),
+		propIdx:  make(map[propPair]map[string]struct{}),
 	}
 }
 
@@ -37,8 +45,8 @@ func (m *MemoryStore) CreateVertex(ctx context.Context, v model.Vertex) (model.V
 	if err := ctx.Err(); err != nil {
 		return model.Vertex{}, err
 	}
-	if !isValidID(v.ID) {
-		return model.Vertex{}, model.ErrInvalidInput
+	if err := validateVertex(v); err != nil {
+		return model.Vertex{}, err
 	}
 
 	m.mu.Lock()
@@ -56,6 +64,7 @@ func (m *MemoryStore) CreateVertex(ctx context.Context, v model.Vertex) (model.V
 		Version:    m.version,
 	}
 	m.vertices[v.ID] = stored
+	m.indexVertexLocked(stored)
 
 	return cloneVertex(stored), nil
 }
@@ -82,17 +91,19 @@ func (m *MemoryStore) UpdateVertex(ctx context.Context, v model.Vertex) (model.V
 	if err := ctx.Err(); err != nil {
 		return model.Vertex{}, err
 	}
-	if !isValidID(v.ID) {
-		return model.Vertex{}, model.ErrInvalidInput
+	if err := validateVertex(v); err != nil {
+		return model.Vertex{}, err
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, exists := m.vertices[v.ID]; !exists {
+	old, exists := m.vertices[v.ID]
+	if !exists {
 		return model.Vertex{}, model.ErrVertexNotFound
 	}
 
+	m.unindexVertexLocked(old)
 	m.version++
 	stored := model.Vertex{
 		ID:         v.ID,
@@ -101,6 +112,7 @@ func (m *MemoryStore) UpdateVertex(ctx context.Context, v model.Vertex) (model.V
 		Version:    m.version,
 	}
 	m.vertices[v.ID] = stored
+	m.indexVertexLocked(stored)
 
 	return cloneVertex(stored), nil
 }
@@ -116,12 +128,11 @@ func (m *MemoryStore) DeleteVertex(ctx context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, exists := m.vertices[id]; !exists {
+	old, exists := m.vertices[id]
+	if !exists {
 		return model.ErrVertexNotFound
 	}
 
-	// 1. Delete all outgoing edges and remove them from target vertices' inEdges.
-	//    If an edge is a self-loop (TargetID == id), this also removes it from inEdges[id].
 	for edgeID := range m.outEdges[id] {
 		e := m.edges[edgeID]
 		removeAdj(m.inEdges, e.TargetID, edgeID)
@@ -129,7 +140,6 @@ func (m *MemoryStore) DeleteVertex(ctx context.Context, id string) error {
 	}
 	delete(m.outEdges, id)
 
-	// 2. Delete all remaining incoming edges and remove them from source vertices' outEdges.
 	for edgeID := range m.inEdges[id] {
 		if e, ok := m.edges[edgeID]; ok {
 			removeAdj(m.outEdges, e.SourceID, edgeID)
@@ -138,7 +148,7 @@ func (m *MemoryStore) DeleteVertex(ctx context.Context, id string) error {
 	}
 	delete(m.inEdges, id)
 
-	// 3. Delete the vertex and bump the graph version.
+	m.unindexVertexLocked(old)
 	delete(m.vertices, id)
 	m.version++
 	return nil
@@ -269,12 +279,39 @@ func (m *MemoryStore) GetNeighbors(ctx context.Context, vertexID string, dir mod
 		collect(m.inEdges[vertexID])
 	}
 
-	// Sort deterministically by edge ID so results match PebbleStore's lexicographic scans.
 	slices.SortFunc(result, func(a, b model.Edge) int {
 		return strings.Compare(a.ID, b.ID)
 	})
 
 	return result, nil
+}
+
+func (m *MemoryStore) FindByLabel(ctx context.Context, label string) ([]model.Vertex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !isValidID(label) {
+		return nil, model.ErrInvalidInput
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.collectVerticesLocked(m.labelIdx[label]), nil
+}
+
+func (m *MemoryStore) FindByProperty(ctx context.Context, key, value string) ([]model.Vertex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !isValidID(key) || strings.ContainsRune(value, '\x00') {
+		return nil, model.ErrInvalidInput
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.collectVerticesLocked(m.propIdx[propPair{key: key, value: value}]), nil
 }
 
 func (m *MemoryStore) GraphVersion(ctx context.Context) (int64, error) {
@@ -290,28 +327,90 @@ func (m *MemoryStore) Close() error {
 	return nil
 }
 
+// --- Internal helpers ---
+
+func (m *MemoryStore) indexVertexLocked(v model.Vertex) {
+	if v.Label != "" {
+		addAdj(m.labelIdx, v.Label, v.ID)
+	}
+	for k, val := range v.Properties {
+		pair := propPair{key: k, value: val}
+		set, ok := m.propIdx[pair]
+		if !ok {
+			set = make(map[string]struct{})
+			m.propIdx[pair] = set
+		}
+		set[v.ID] = struct{}{}
+	}
+}
+
+func (m *MemoryStore) unindexVertexLocked(v model.Vertex) {
+	if v.Label != "" {
+		removeAdj(m.labelIdx, v.Label, v.ID)
+	}
+	for k, val := range v.Properties {
+		pair := propPair{key: k, value: val}
+		if set, ok := m.propIdx[pair]; ok {
+			delete(set, v.ID)
+			if len(set) == 0 {
+				delete(m.propIdx, pair)
+			}
+		}
+	}
+}
+
+func (m *MemoryStore) collectVerticesLocked(ids map[string]struct{}) []model.Vertex {
+	if len(ids) == 0 {
+		return nil
+	}
+	result := make([]model.Vertex, 0, len(ids))
+	for id := range ids {
+		if v, ok := m.vertices[id]; ok {
+			result = append(result, cloneVertex(v))
+		}
+	}
+	slices.SortFunc(result, func(a, b model.Vertex) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return result
+}
 
 func isValidID(id string) bool {
 	return id != "" && !strings.ContainsRune(id, '\x00')
 }
 
-func addAdj(index map[string]map[string]struct{}, vertexID, edgeID string) {
-	set, ok := index[vertexID]
-	if !ok {
-		set = make(map[string]struct{})
-		index[vertexID] = set
+func validateVertex(v model.Vertex) error {
+	if !isValidID(v.ID) {
+		return model.ErrInvalidInput
 	}
-	set[edgeID] = struct{}{}
+	if strings.ContainsRune(v.Label, '\x00') {
+		return model.ErrInvalidInput
+	}
+	for k, val := range v.Properties {
+		if !isValidID(k) || strings.ContainsRune(val, '\x00') {
+			return model.ErrInvalidInput
+		}
+	}
+	return nil
 }
 
-func removeAdj(index map[string]map[string]struct{}, vertexID, edgeID string) {
-	set, ok := index[vertexID]
+func addAdj(index map[string]map[string]struct{}, key, memberID string) {
+	set, ok := index[key]
+	if !ok {
+		set = make(map[string]struct{})
+		index[key] = set
+	}
+	set[memberID] = struct{}{}
+}
+
+func removeAdj(index map[string]map[string]struct{}, key, memberID string) {
+	set, ok := index[key]
 	if !ok {
 		return
 	}
-	delete(set, edgeID)
+	delete(set, memberID)
 	if len(set) == 0 {
-		delete(index, vertexID)
+		delete(index, key)
 	}
 }
 

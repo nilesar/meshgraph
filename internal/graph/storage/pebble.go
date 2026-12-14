@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,25 +15,32 @@ import (
 	"github.com/cockroachdb/pebble"
 
 	"meshgraph/internal/graph/model"
+	"meshgraph/internal/graph/wal"
 )
 
-// Compile-time check that *PebbleStore satisfies Day 1's Store interface.
 var _ Store = (*PebbleStore)(nil)
 
-// PebbleStore is a durable, LSM-backed property graph storage engine.
+// PebbleStore is a durable, LSM-backed property graph storage engine
+// paired with a versioned mutation WAL for replay and point-in-time recovery.
 type PebbleStore struct {
 	mu        sync.RWMutex
 	db        *pebble.DB
+	wal       *wal.WAL
 	writeOpts *pebble.WriteOptions
 	version   int64
 }
 
-// OpenPebbleStore opens or initializes a Pebble graph database at dir.
-// When syncWrites is true, every committed batch fsyncs its WAL entry to disk.
+// OpenPebbleStore opens or initializes a Pebble graph database and mutation WAL at dir.
 func OpenPebbleStore(dir string, syncWrites bool) (*PebbleStore, error) {
 	db, err := pebble.Open(dir, &pebble.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("open pebble at %s: %w", dir, err)
+	}
+
+	mutWAL, err := wal.Open(filepath.Join(dir, "mutations.wal"), syncWrites)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 
 	wOpts := pebble.NoSync
@@ -42,16 +50,23 @@ func OpenPebbleStore(dir string, syncWrites bool) (*PebbleStore, error) {
 
 	ps := &PebbleStore{
 		db:        db,
+		wal:       mutWAL,
 		writeOpts: wOpts,
 	}
 
 	ver, err := ps.loadVersion()
 	if err != nil {
+		_ = mutWAL.Close()
 		_ = db.Close()
 		return nil, err
 	}
 	ps.version = ver
 	return ps, nil
+}
+
+// WALPath returns the path to the mutation WAL file managed by this store.
+func (p *PebbleStore) WALPath() string {
+	return p.wal.Path()
 }
 
 func (p *PebbleStore) loadVersion() (int64, error) {
@@ -74,8 +89,8 @@ func (p *PebbleStore) CreateVertex(ctx context.Context, v model.Vertex) (model.V
 	if err := ctx.Err(); err != nil {
 		return model.Vertex{}, err
 	}
-	if !isValidID(v.ID) {
-		return model.Vertex{}, model.ErrInvalidInput
+	if err := validateVertex(v); err != nil {
+		return model.Vertex{}, err
 	}
 
 	p.mu.Lock()
@@ -108,7 +123,18 @@ func (p *PebbleStore) CreateVertex(ctx context.Context, v model.Vertex) (model.V
 	if err := batch.Set(vertexKey(v.ID), raw, nil); err != nil {
 		return model.Vertex{}, err
 	}
+	if err := batchSetVertexIndexes(batch, stored); err != nil {
+		return model.Vertex{}, err
+	}
 	if err := setBatchVersion(batch, nextVer); err != nil {
+		return model.Vertex{}, err
+	}
+
+	if err := p.wal.Append(wal.Record{
+		Version: nextVer,
+		Op:      wal.OpCreateVertex,
+		Vertex:  &stored,
+	}); err != nil {
 		return model.Vertex{}, err
 	}
 	if err := batch.Commit(p.writeOpts); err != nil {
@@ -155,19 +181,16 @@ func (p *PebbleStore) UpdateVertex(ctx context.Context, v model.Vertex) (model.V
 	if err := ctx.Err(); err != nil {
 		return model.Vertex{}, err
 	}
-	if !isValidID(v.ID) {
-		return model.Vertex{}, model.ErrInvalidInput
+	if err := validateVertex(v); err != nil {
+		return model.Vertex{}, err
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	exists, err := p.keyExists(vertexKey(v.ID))
+	old, err := p.getVertexLocked(v.ID)
 	if err != nil {
 		return model.Vertex{}, err
-	}
-	if !exists {
-		return model.Vertex{}, model.ErrVertexNotFound
 	}
 
 	nextVer := p.version + 1
@@ -186,10 +209,25 @@ func (p *PebbleStore) UpdateVertex(ctx context.Context, v model.Vertex) (model.V
 	batch := p.db.NewBatch()
 	defer batch.Close()
 
+	// Remove stale secondary index entries before writing updated ones.
+	if err := batchDeleteVertexIndexes(batch, old); err != nil {
+		return model.Vertex{}, err
+	}
 	if err := batch.Set(vertexKey(v.ID), raw, nil); err != nil {
 		return model.Vertex{}, err
 	}
+	if err := batchSetVertexIndexes(batch, stored); err != nil {
+		return model.Vertex{}, err
+	}
 	if err := setBatchVersion(batch, nextVer); err != nil {
+		return model.Vertex{}, err
+	}
+
+	if err := p.wal.Append(wal.Record{
+		Version: nextVer,
+		Op:      wal.OpUpdateVertex,
+		Vertex:  &stored,
+	}); err != nil {
 		return model.Vertex{}, err
 	}
 	if err := batch.Commit(p.writeOpts); err != nil {
@@ -211,12 +249,9 @@ func (p *PebbleStore) DeleteVertex(ctx context.Context, id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	exists, err := p.keyExists(vertexKey(id))
+	old, err := p.getVertexLocked(id)
 	if err != nil {
 		return err
-	}
-	if !exists {
-		return model.ErrVertexNotFound
 	}
 
 	batch := p.db.NewBatch()
@@ -224,9 +259,7 @@ func (p *PebbleStore) DeleteVertex(ctx context.Context, id string) error {
 
 	deletedEdges := make(map[string]struct{})
 
-	// 1. Delete all outgoing edges and their reverse entries on target vertices.
-	//    Self-loops (TargetID == id) are recorded in deletedEdges so step 2 skips them.
-	outIDs, err := p.scanAdjIDsLocked(outAdjPrefix(id))
+	outIDs, err := p.scanTrailingIDsLocked(outAdjPrefix(id))
 	if err != nil {
 		return err
 	}
@@ -247,8 +280,7 @@ func (p *PebbleStore) DeleteVertex(ctx context.Context, id string) error {
 		deletedEdges[edgeID] = struct{}{}
 	}
 
-	// 2. Delete all remaining incoming edges and their forward entries on source vertices.
-	inIDs, err := p.scanAdjIDsLocked(inAdjPrefix(id))
+	inIDs, err := p.scanTrailingIDsLocked(inAdjPrefix(id))
 	if err != nil {
 		return err
 	}
@@ -271,12 +303,22 @@ func (p *PebbleStore) DeleteVertex(ctx context.Context, id string) error {
 		}
 	}
 
-	// 3. Delete the vertex and bump graph version in the same atomic batch.
 	nextVer := p.version + 1
+	if err := batchDeleteVertexIndexes(batch, old); err != nil {
+		return err
+	}
 	if err := batch.Delete(vertexKey(id), nil); err != nil {
 		return err
 	}
 	if err := setBatchVersion(batch, nextVer); err != nil {
+		return err
+	}
+
+	if err := p.wal.Append(wal.Record{
+		Version:  nextVer,
+		Op:       wal.OpDeleteVertex,
+		TargetID: id,
+	}); err != nil {
 		return err
 	}
 	if err := batch.Commit(p.writeOpts); err != nil {
@@ -303,13 +345,11 @@ func (p *PebbleStore) CreateEdge(ctx context.Context, e model.Edge) (model.Edge,
 	} else if exists {
 		return model.Edge{}, model.ErrEdgeExists
 	}
-
 	if exists, err := p.keyExists(vertexKey(e.SourceID)); err != nil {
 		return model.Edge{}, err
 	} else if !exists {
 		return model.Edge{}, model.ErrVertexNotFound
 	}
-
 	if exists, err := p.keyExists(vertexKey(e.TargetID)); err != nil {
 		return model.Edge{}, err
 	} else if !exists {
@@ -344,6 +384,14 @@ func (p *PebbleStore) CreateEdge(ctx context.Context, e model.Edge) (model.Edge,
 		return model.Edge{}, err
 	}
 	if err := setBatchVersion(batch, nextVer); err != nil {
+		return model.Edge{}, err
+	}
+
+	if err := p.wal.Append(wal.Record{
+		Version: nextVer,
+		Op:      wal.OpCreateEdge,
+		Edge:    &stored,
+	}); err != nil {
 		return model.Edge{}, err
 	}
 	if err := batch.Commit(p.writeOpts); err != nil {
@@ -418,6 +466,14 @@ func (p *PebbleStore) DeleteEdge(ctx context.Context, id string) error {
 	if err := setBatchVersion(batch, nextVer); err != nil {
 		return err
 	}
+
+	if err := p.wal.Append(wal.Record{
+		Version:  nextVer,
+		Op:       wal.OpDeleteEdge,
+		TargetID: id,
+	}); err != nil {
+		return err
+	}
 	if err := batch.Commit(p.writeOpts); err != nil {
 		return err
 	}
@@ -450,14 +506,14 @@ func (p *PebbleStore) GetNeighbors(ctx context.Context, vertexID string, dir mod
 
 	var edgeIDs []string
 	if dir == model.DirectionOut || dir == model.DirectionBoth {
-		outIDs, err := p.scanAdjIDsLocked(outAdjPrefix(vertexID))
+		outIDs, err := p.scanTrailingIDsLocked(outAdjPrefix(vertexID))
 		if err != nil {
 			return nil, err
 		}
 		edgeIDs = append(edgeIDs, outIDs...)
 	}
 	if dir == model.DirectionIn || dir == model.DirectionBoth {
-		inIDs, err := p.scanAdjIDsLocked(inAdjPrefix(vertexID))
+		inIDs, err := p.scanTrailingIDsLocked(inAdjPrefix(vertexID))
 		if err != nil {
 			return nil, err
 		}
@@ -494,6 +550,34 @@ func (p *PebbleStore) GetNeighbors(ctx context.Context, vertexID string, dir mod
 	return result, nil
 }
 
+func (p *PebbleStore) FindByLabel(ctx context.Context, label string) ([]model.Vertex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !isValidID(label) {
+		return nil, model.ErrInvalidInput
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	return p.findVerticesByPrefixLocked(labelPrefix(label))
+}
+
+func (p *PebbleStore) FindByProperty(ctx context.Context, key, value string) ([]model.Vertex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !isValidID(key) || strings.ContainsRune(value, '\x00') {
+		return nil, model.ErrInvalidInput
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	return p.findVerticesByPrefixLocked(propPrefix(key, value))
+}
+
 func (p *PebbleStore) GraphVersion(ctx context.Context) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -506,12 +590,16 @@ func (p *PebbleStore) GraphVersion(ctx context.Context) (int64, error) {
 func (p *PebbleStore) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.db == nil {
-		return nil
+	var walErr, dbErr error
+	if p.wal != nil {
+		walErr = p.wal.Close()
+		p.wal = nil
 	}
-	err := p.db.Close()
-	p.db = nil
-	return err
+	if p.db != nil {
+		dbErr = p.db.Close()
+		p.db = nil
+	}
+	return errors.Join(walErr, dbErr)
 }
 
 // --- Internal helpers ---
@@ -528,7 +616,7 @@ func (p *PebbleStore) keyExists(key []byte) (bool, error) {
 	return true, nil
 }
 
-func (p *PebbleStore) scanAdjIDsLocked(prefix []byte) ([]string, error) {
+func (p *PebbleStore) scanTrailingIDsLocked(prefix []byte) ([]string, error) {
 	iter, err := p.db.NewIter(&pebble.IterOptions{
 		LowerBound: prefix,
 		UpperBound: prefixUpperBound(prefix),
@@ -546,6 +634,54 @@ func (p *PebbleStore) scanAdjIDsLocked(prefix []byte) ([]string, error) {
 		return nil, err
 	}
 	return ids, nil
+}
+
+func (p *PebbleStore) findVerticesByPrefixLocked(prefix []byte) ([]model.Vertex, error) {
+	ids, err := p.scanTrailingIDsLocked(prefix)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	result := make([]model.Vertex, 0, len(ids))
+	for _, id := range ids {
+		v, err := p.getVertexLocked(id)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, v)
+	}
+	return result, nil
+}
+
+func batchSetVertexIndexes(batch *pebble.Batch, v model.Vertex) error {
+	if v.Label != "" {
+		if err := batch.Set(labelKey(v.Label, v.ID), nil, nil); err != nil {
+			return err
+		}
+	}
+	for k, val := range v.Properties {
+		if err := batch.Set(propKey(k, val, v.ID), nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func batchDeleteVertexIndexes(batch *pebble.Batch, v model.Vertex) error {
+	if v.Label != "" {
+		if err := batch.Delete(labelKey(v.Label, v.ID), nil); err != nil {
+			return err
+		}
+	}
+	for k, val := range v.Properties {
+		if err := batch.Delete(propKey(k, val, v.ID), nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func setBatchVersion(batch *pebble.Batch, ver int64) error {
